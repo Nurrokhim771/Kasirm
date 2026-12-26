@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Kasirm - Produk</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+</head>
+<body>
+    <nav class="navbar">
+        <a href="/" class="logo">🛒 Kasirm</a>
+        <ul class="nav-links">
+            <li><a href="/">Kasir</a></li>
+            <li><a href="/products" class="active">Produk</a></li>
+            <li><a href="/history">Riwayat</a></li>
+        </ul>
+    </nav>
+
+    <div class="container">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 2rem;">
+            <h1 style="font-size: 1.5rem; font-weight: 700;">Manajemen Produk</h1>
+            <button class="btn btn-primary" onclick="openModal()">+ Tambah Produk</button>
+        </div>
+
+        <div class="card">
+            <table class="table" id="productsTable">
+                <thead>
+                    <tr>
+                        <th>Nama Produk</th>
+                        <th>Harga</th>
+                        <th>Stok</th>
+                        <th>Aksi</th>
+                    </tr>
+                </thead>
+                <tbody id="productsBody">
+                    <tr><td colspan="4" class="empty-state">Memuat...</td></tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <!-- Modal -->
+    <div class="modal" id="productModal">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h3 id="modalTitle">Tambah Produk</h3>
+                <button class="modal-close" onclick="closeModal()">&times;</button>
+            </div>
+            <form id="productForm" onsubmit="saveProduct(event)">
+                <input type="hidden" id="productId">
+                <div class="form-group">
+                    <label>Nama Produk</label>
+                    <input type="text" class="form-control" id="productName" required>
+                </div>
+                <div class="form-group">
+                    <label>Harga (Rp)</label>
+                    <input type="number" class="form-control" id="productPrice" min="0" required>
+                </div>
+                <div class="form-group">
+                    <label>Stok</label>
+                    <input type="number" class="form-control" id="productStock" min="0" required>
+                </div>
+                <div class="modal-actions">
+                    <button type="button" class="btn" onclick="closeModal()" style="background: var(--border);">Batal</button>
+                    <button type="submit" class="btn btn-primary">Simpan</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <script src="{{ url_for('static', filename='js/app.js') }}"></script>
+    <script>
+        let products = [];
+        let editingId = null;
+
+        async function loadProducts() {
+            const res = await fetch('/api/products');
+            products = await res.json();
+            renderTable();
+        }
+
+        function renderTable() {
+            const body = document.getElementById('productsBody');
+            if (products.length === 0) {
+                body.innerHTML = '<tr><td colspan="4" class="empty-state"><div class="icon">📭</div><p>Belum ada produk</p></td></tr>';
+                return;
+            }
+            body.innerHTML = products.map(p => `
+                <tr>
+                    <td>${p.name}</td>
+                    <td>${formatRupiah(p.price)}</td>
+                    <td>
+                        <span class="badge ${p.stock > 0 ? 'badge-success' : 'badge-danger'}">${p.stock}</span>
+                    </td>
+                    <td>
+                        <button class="btn btn-sm" style="background: var(--bg); margin-right: 0.5rem;" onclick="editProduct(${p.id})">Edit</button>
+                        <button class="btn btn-danger btn-sm" onclick="deleteProduct(${p.id})">Hapus</button>
+                    </td>
+                </tr>
+            `).join('');
+        }
+
+        function openModal(product = null) {
+            editingId = product ? product.id : null;
+            document.getElementById('modalTitle').textContent = product ? 'Edit Produk' : 'Tambah Produk';
+            document.getElementById('productId').value = product ? product.id : '';
+            document.getElementById('productName').value = product ? product.name : '';
+            document.getElementById('productPrice').value = product ? product.price : '';
+            document.getElementById('productStock').value = product ? product.stock : '';
+            document.getElementById('productModal').classList.add('active');
+        }
+
+        function closeModal() {
+            document.getElementById('productModal').classList.remove('active');
+            editingId = null;
+        }
+
+        function editProduct(id) {
+            const product = products.find(p => p.id === id);
+            if (product) openModal(product);
+        }
+
+        async function saveProduct(event) {
+            event.preventDefault();
+            const data = {
+                name: document.getElementById('productName').value,
+                price: parseFloat(document.getElementById('productPrice').value),
+                stock: parseInt(document.getElementById('productStock').value)
+            };
+            
+            const url = editingId ? `/api/products/${editingId}` : '/api/products';
+            const method = editingId ? 'PUT' : 'POST';
+            
+            const res = await fetch(url, {
+                method: method,
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(data)
+            });
+            
+            if (res.ok) {
+                showToast(editingId ? 'Produk diperbarui!' : 'Produk ditambahkan!');
+                closeModal();
+                loadProducts();
+            } else {
+                showToast('Gagal menyimpan produk', true);
+            }
+        }
+
+        async function deleteProduct(id) {
+            if (!confirm('Yakin ingin menghapus produk ini?')) return;
+            const res = await fetch(`/api/products/${id}`, { method: 'DELETE' });
+            if (res.ok) {
+                showToast('Produk dihapus!');
+                loadProducts();
+            } else {
+                showToast('Gagal menghapus produk', true);
+            }
+        }
+
+        loadProducts();
+    </script>
+</body>
+</html>
