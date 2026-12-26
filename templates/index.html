@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Kasirm - Point of Sale</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+</head>
+<body>
+    <nav class="navbar">
+        <a href="/" class="logo">🛒 Kasirm</a>
+        <ul class="nav-links">
+            <li><a href="/" class="active">Kasir</a></li>
+            <li><a href="/products">Produk</a></li>
+            <li><a href="/history">Riwayat</a></li>
+        </ul>
+    </nav>
+
+    <div class="container">
+        <div class="stats-grid" id="statsGrid">
+            <div class="stat-card">
+                <div class="stat-icon primary">📦</div>
+                <div class="stat-info">
+                    <h3>Total Produk</h3>
+                    <div class="value" id="totalProducts">-</div>
+                </div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-icon success">💰</div>
+                <div class="stat-info">
+                    <h3>Pendapatan Hari Ini</h3>
+                    <div class="value" id="todayRevenue">-</div>
+                </div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-icon warning">🧾</div>
+                <div class="stat-info">
+                    <h3>Total Transaksi</h3>
+                    <div class="value" id="totalTransactions">-</div>
+                </div>
+            </div>
+        </div>
+
+        <div class="pos-layout">
+            <div class="card">
+                <h2 class="card-title">Pilih Produk</h2>
+                <div class="product-grid" id="productGrid">
+                    <div class="empty-state">
+                        <div class="icon">📭</div>
+                        <p>Memuat produk...</p>
+                    </div>
+                </div>
+            </div>
+
+            <div class="card">
+                <h2 class="card-title">Keranjang</h2>
+                <div id="cartItems">
+                    <div class="empty-state">
+                        <div class="icon">🛒</div>
+                        <p>Keranjang kosong</p>
+                    </div>
+                </div>
+                <div class="cart-total">
+                    <span>Total</span>
+                    <span id="cartTotal">Rp 0</span>
+                </div>
+                <button class="btn btn-success" style="width: 100%; margin-top: 1rem;" onclick="checkout()" id="checkoutBtn" disabled>
+                    💳 Bayar
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <script src="{{ url_for('static', filename='js/app.js') }}"></script>
+    <script>
+        // POS page specific logic
+        let cart = [];
+        let products = [];
+
+        async function loadStats() {
+            const res = await fetch('/api/stats');
+            const stats = await res.json();
+            document.getElementById('totalProducts').textContent = stats.total_products;
+            document.getElementById('todayRevenue').textContent = formatRupiah(stats.today_revenue);
+            document.getElementById('totalTransactions').textContent = stats.total_transactions;
+        }
+
+        async function loadProducts() {
+            const res = await fetch('/api/products');
+            products = await res.json();
+            renderProducts();
+        }
+
+        function renderProducts() {
+            const grid = document.getElementById('productGrid');
+            if (products.length === 0) {
+                grid.innerHTML = '<div class="empty-state"><div class="icon">📭</div><p>Belum ada produk. Tambahkan di menu Produk.</p></div>';
+                return;
+            }
+            grid.innerHTML = products.map(p => `
+                <div class="product-card ${p.stock <= 0 ? 'out-of-stock' : ''}" onclick="addToCart(${p.id})">
+                    <h4>${p.name}</h4>
+                    <div class="price">${formatRupiah(p.price)}</div>
+                    <div class="stock">Stok: ${p.stock}</div>
+                </div>
+            `).join('');
+        }
+
+        function addToCart(productId) {
+            const product = products.find(p => p.id === productId);
+            if (!product || product.stock <= 0) return;
+            
+            const existing = cart.find(item => item.product_id === productId);
+            if (existing) {
+                if (existing.quantity < product.stock) {
+                    existing.quantity++;
+                }
+            } else {
+                cart.push({
+                    product_id: product.id,
+                    name: product.name,
+                    price: product.price,
+                    quantity: 1,
+                    stock: product.stock
+                });
+            }
+            renderCart();
+        }
+
+        function renderCart() {
+            const container = document.getElementById('cartItems');
+            const totalEl = document.getElementById('cartTotal');
+            const checkoutBtn = document.getElementById('checkoutBtn');
+            
+            if (cart.length === 0) {
+                container.innerHTML = '<div class="empty-state"><div class="icon">🛒</div><p>Keranjang kosong</p></div>';
+                totalEl.textContent = 'Rp 0';
+                checkoutBtn.disabled = true;
+                return;
+            }
+            
+            container.innerHTML = cart.map((item, idx) => `
+                <div class="cart-item">
+                    <div class="cart-item-info">
+                        <h5>${item.name}</h5>
+                        <div class="price">${formatRupiah(item.price)}</div>
+                    </div>
+                    <div class="cart-item-actions">
+                        <button class="qty-btn" onclick="updateQty(${idx}, -1)">−</button>
+                        <span class="qty-value">${item.quantity}</span>
+                        <button class="qty-btn" onclick="updateQty(${idx}, 1)">+</button>
+                        <button class="btn btn-danger btn-sm" onclick="removeFromCart(${idx})" style="margin-left: 0.5rem;">×</button>
+                    </div>
+                </div>
+            `).join('');
+            
+            const total = cart.reduce((sum, item) => sum + item.price * item.quantity, 0);
+            totalEl.textContent = formatRupiah(total);
+            checkoutBtn.disabled = false;
+        }
+
+        function updateQty(idx, delta) {
+            const item = cart[idx];
+            const newQty = item.quantity + delta;
+            if (newQty <= 0) {
+                cart.splice(idx, 1);
+            } else if (newQty <= item.stock) {
+                item.quantity = newQty;
+            }
+            renderCart();
+        }
+
+        function removeFromCart(idx) {
+            cart.splice(idx, 1);
+            renderCart();
+        }
+
+        async function checkout() {
+            if (cart.length === 0) return;
+            
+            const res = await fetch('/api/transactions', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ items: cart })
+            });
+            
+            if (res.ok) {
+                showToast('Transaksi berhasil! 🎉');
+                cart = [];
+                renderCart();
+                loadProducts();
+                loadStats();
+            } else {
+                showToast('Gagal membuat transaksi', true);
+            }
+        }
+
+        // Init
+        loadStats();
+        loadProducts();
+    </script>
+</body>
+</html>

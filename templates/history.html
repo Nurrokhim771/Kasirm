@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Kasirm - Riwayat Transaksi</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+</head>
+<body>
+    <nav class="navbar">
+        <a href="/" class="logo">🛒 Kasirm</a>
+        <ul class="nav-links">
+            <li><a href="/">Kasir</a></li>
+            <li><a href="/products">Produk</a></li>
+            <li><a href="/history" class="active">Riwayat</a></li>
+        </ul>
+    </nav>
+
+    <div class="container">
+        <h1 style="font-size: 1.5rem; font-weight: 700; margin-bottom: 2rem;">Riwayat Transaksi</h1>
+
+        <div id="transactionsList">
+            <div class="card empty-state">
+                <div class="icon">🧾</div>
+                <p>Memuat riwayat...</p>
+            </div>
+        </div>
+    </div>
+
+    <script src="{{ url_for('static', filename='js/app.js') }}"></script>
+    <script>
+        async function loadTransactions() {
+            const res = await fetch('/api/transactions');
+            const transactions = await res.json();
+            renderTransactions(transactions);
+        }
+
+        function renderTransactions(transactions) {
+            const container = document.getElementById('transactionsList');
+            if (transactions.length === 0) {
+                container.innerHTML = '<div class="card empty-state"><div class="icon">🧾</div><p>Belum ada transaksi</p></div>';
+                return;
+            }
+            
+            container.innerHTML = transactions.map(t => `
+                <div class="card" style="margin-bottom: 1rem;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
+                        <div>
+                            <strong>Transaksi #${t.id}</strong>
+                            <span style="color: var(--text-light); margin-left: 1rem;">${formatDate(t.created_at)}</span>
+                        </div>
+                        <strong style="font-size: 1.25rem; color: var(--primary);">${formatRupiah(t.total)}</strong>
+                    </div>
+                    <table class="table">
+                        <thead>
+                            <tr>
+                                <th>Produk</th>
+                                <th>Harga</th>
+                                <th>Qty</th>
+                                <th>Subtotal</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            ${t.items.map(item => `
+                                <tr>
+                                    <td>${item.product_name}</td>
+                                    <td>${formatRupiah(item.price)}</td>
+                                    <td>${item.quantity}</td>
+                                    <td>${formatRupiah(item.price * item.quantity)}</td>
+                                </tr>
+                            `).join('')}
+                        </tbody>
+                    </table>
+                </div>
+            `).join('');
+        }
+
+        loadTransactions();
+    </script>
+</body>
+</html>
