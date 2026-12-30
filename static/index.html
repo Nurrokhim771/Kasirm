@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kasirm - Aplikasi Kasir UMKM</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <section id="login-screen" class="login-screen">
+    <div class="login-card">
+      <div class="brand">
+        <span class="brand-mark">K</span>
+        <div>
+          <h1>Kasirm</h1>
+          <p>Aplikasi kasir UMKM</p>
+        </div>
+      </div>
+      <h2>Masuk ke akun</h2>
+      <p class="login-description">Gunakan akun admin atau kasir untuk melanjutkan.</p>
+      <form id="login-form" class="form">
+        <label>
+          Username
+          <input id="login-username" type="text" autocomplete="username" required placeholder="admin atau kasir">
+        </label>
+        <label>
+          Password
+          <input id="login-password" type="password" autocomplete="current-password" required placeholder="Password">
+        </label>
+        <button id="login-button" class="button primary" type="submit">Masuk</button>
+      </form>
+      <p id="login-error" class="message error" role="alert" hidden></p>
+    </div>
+  </section>
+
+  <div id="app-shell" hidden>
+    <header class="app-header">
+      <div class="header-content">
+        <div class="brand">
+          <span class="brand-mark">K</span>
+          <div>
+            <h1>Kasirm</h1>
+            <p>Aplikasi kasir UMKM</p>
+          </div>
+        </div>
+        <nav class="tabs" aria-label="Navigasi utama">
+          <button class="tab active" type="button" data-tab="pos">Kasir</button>
+          <button class="tab" type="button" data-tab="products" data-admin="true">Produk</button>
+          <button class="tab" type="button" data-tab="sales" data-admin="true">Transaksi</button>
+          <button class="tab" type="button" data-tab="reports" data-admin="true">Laporan</button>
+          <button class="tab" type="button" data-tab="printer">Printer</button>
+        </nav>
+        <div class="user-menu">
+          <span id="current-user"></span>
+          <button id="logout" class="button secondary small" type="button">Keluar</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="container">
+      <div id="message" class="message" role="status" aria-live="polite" hidden></div>
+
+      <section id="tab-pos" class="tab-panel active">
+        <div class="pos-layout">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>Produk</h2>
+                <p>Pilih produk untuk dimasukkan ke keranjang.</p>
+              </div>
+              <input id="product-search" class="search-input" type="search" placeholder="Cari produk..." aria-label="Cari produk">
+            </div>
+            <div id="product-grid" class="product-grid">
+              <p class="empty-state">Memuat produk...</p>
+            </div>
+          </div>
+
+          <aside class="panel cart-panel">
+            <div class="panel-header">
+              <div>
+                <h2>Keranjang</h2>
+                <p id="cart-count">0 item</p>
+              </div>
+              <button id="clear-cart" class="button secondary small" type="button">Kosongkan</button>
+            </div>
+            <div id="cart-items" class="cart-items">
+              <p class="empty-state">Keranjang masih kosong.</p>
+            </div>
+            <div class="cart-footer">
+              <div class="total-row">
+                <span>Total</span>
+                <strong id="cart-total">Rp0</strong>
+              </div>
+              <button id="checkout" class="button primary" type="button" disabled>Bayar</button>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <section id="tab-products" class="tab-panel" hidden>
+        <div class="two-column">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 id="product-form-title">Tambah produk</h2>
+                <p>Lengkapi data produk dan stok awal.</p>
+              </div>
+            </div>
+            <form id="product-form" class="form">
+              <input id="product-id" type="hidden">
+              <label>
+                Nama produk
+                <input id="product-name" type="text" maxlength="120" required placeholder="Contoh: Kopi susu">
+              </label>
+              <div class="form-row">
+                <label>
+                  Harga (Rp)
+                  <input id="product-price" type="number" min="0" step="1" required placeholder="15000">
+                </label>
+                <label>
+                  Stok
+                  <input id="product-stock" type="number" min="0" step="1" required placeholder="20">
+                </label>
+              </div>
+              <div class="form-actions">
+                <button id="save-product" class="button primary" type="submit">Simpan produk</button>
+                <button id="cancel-edit" class="button secondary" type="button" hidden>Batal</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>Daftar produk</h2>
+                <p id="product-count">0 produk</p>
+              </div>
+            </div>
+            <div class="table-wrapper">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Produk</th>
+                    <th>Harga</th>
+                    <th>Stok</th>
+                    <th>Aksi</th>
+                  </tr>
+                </thead>
+                <tbody id="product-table"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-sales" class="tab-panel" hidden>
+        <div class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>Riwayat transaksi</h2>
+              <p>100 transaksi terakhir.</p>
+            </div>
+            <button id="refresh-sales" class="button secondary small" type="button">Muat ulang</button>
+          </div>
+          <div class="table-wrapper">
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Waktu</th>
+                  <th>Kasir</th>
+                  <th>Item</th>
+                  <th>Total</th>
+                  <th>Aksi</th>
+                </tr>
+              </thead>
+              <tbody id="sales-table"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-reports" class="tab-panel" hidden>
+        <div class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>Rekap bulanan</h2>
+              <p>Ringkasan penjualan dan produk terlaris per bulan.</p>
+            </div>
+            <input id="report-month" type="month" aria-label="Bulan laporan">
+          </div>
+          <div class="summary-grid">
+            <div class="summary-card">
+              <span>Total penjualan</span>
+              <strong id="report-total">Rp0</strong>
+            </div>
+            <div class="summary-card">
+              <span>Jumlah transaksi</span>
+              <strong id="report-count">0</strong>
+            </div>
+          </div>
+          <h3>Rekap per hari</h3>
+          <div class="table-wrapper">
+            <table>
+              <thead>
+                <tr>
+                  <th>Tanggal</th>
+                  <th>Transaksi</th>
+                  <th>Total</th>
+                </tr>
+              </thead>
+              <tbody id="report-daily"></tbody>
+            </table>
+          </div>
+          <h3>Produk terlaris</h3>
+          <div class="table-wrapper">
+            <table>
+              <thead>
+                <tr>
+                  <th>Produk</th>
+                  <th>Terjual</th>
+                  <th>Total</th>
+                </tr>
+              </thead>
+              <tbody id="report-products"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-printer" class="tab-panel" hidden>
+        <div class="two-column">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>Printer thermal/SPP</h2>
+                <p id="printer-status">Memuat pengaturan printer...</p>
+              </div>
+            </div>
+            <form id="printer-form" class="form">
+              <label>
+                Alamat MAC Bluetooth
+                <input id="printer-mac" type="text" maxlength="17" placeholder="AA:BB:CC:DD:EE:FF">
+              </label>
+              <label>
+                Channel RFCOMM
+                <input id="printer-channel" type="number" min="1" max="30" step="1" value="1">
+              </label>
+              <label class="checkbox-label">
+                <input id="printer-enabled" type="checkbox">
+                Aktifkan printer
+              </label>
+              <div class="form-actions">
+                <button id="save-printer" class="button primary" type="submit">Simpan pengaturan</button>
+                <button id="test-printer" class="button secondary" type="button">Cetak tes</button>
+              </div>
+            </form>
+          </div>
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>Cara menggunakan</h2>
+                <p>Koneksi menggunakan RFCOMM di Linux/BlueZ.</p>
+              </div>
+            </div>
+            <ol class="help-list">
+              <li>Pasangkan printer dengan komputer melalui pengaturan Bluetooth sistem.</li>
+              <li>Catat alamat MAC dan channel RFCOMM printer.</li>
+              <li>Admin mengisi pengaturan, lalu kasir dapat mencetak struk setelah transaksi.</li>
+              <li>Gunakan tombol Cetak tes untuk memeriksa koneksi sebelum transaksi.</li>
+            </ol>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <dialog id="receipt-dialog" class="receipt-dialog">
+    <div class="dialog-header">
+      <h2 id="receipt-title">Detail transaksi</h2>
+      <div class="dialog-actions">
+        <button id="print-receipt" class="button primary small" type="button">Cetak</button>
+        <button id="close-receipt" class="button secondary small" type="button">Tutup</button>
+      </div>
+    </div>
+    <div id="receipt-content"></div>
+  </dialog>
+</body>
+</html>
