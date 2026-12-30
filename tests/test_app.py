@@ -96,6 +96,31 @@ class DatabaseTest(unittest.TestCase):
         self.assertEqual(empty_report["total_sales"], 0)
         self.assertEqual(empty_report["top_products"], [])
 
+    def test_monthly_report(self):
+        coffee = self.db.create_product("Kopi susu", 15000, 10)
+        sale = self.db.create_sale([{"product_id": coffee["id"], "quantity": 2}])
+        connection = self.db.connect()
+        try:
+            connection.execute(
+                "UPDATE sales SET created_at = ? WHERE id = ?",
+                ("2024-02-10T10:00:00", sale["id"]),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        report = self.db.get_monthly_report("2024-02")
+        self.assertEqual(report["transaction_count"], 1)
+        self.assertEqual(report["total_sales"], 30000)
+        self.assertEqual(report["daily_sales"][0]["day"], "2024-02-10")
+        self.assertEqual(report["top_products"][0]["quantity"], 2)
+
+        empty_report = self.db.get_monthly_report("2024-03")
+        self.assertEqual(empty_report["transaction_count"], 0)
+        self.assertEqual(empty_report["total_sales"], 0)
+        with self.assertRaises(APIError):
+            self.db.get_monthly_report("2024-13")
+
     def test_product_validation(self):
         with self.assertRaises(APIError):
             product_values({"name": "", "price": 1000, "stock": 1})

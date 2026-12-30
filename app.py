@@ -1,15 +1,26 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
+import re
+import secrets
 import sqlite3
-from datetime import datetime
+from datetime import date, datetime, timedelta
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from printer import PrinterError, ReceiptPrinter, build_receipt, build_test_receipt
+
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
+SESSION_COOKIE = "kasirm_session"
+SESSION_DURATION_HOURS = 8
+PASSWORD_ITERATIONS = 200_000
+MAC_PATTERN = re.compile(r"^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
 
 
 class APIError(Exception):
@@ -51,6 +62,16 @@ def product_values(data: dict) -> tuple[str, int, int]:
     return name, price, stock
 
 
+def hash_password(password: str, salt: bytes) -> str:
+    return hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, PASSWORD_ITERATIONS
+    ).hex()
+
+
+def hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
 class Database:
     def __init__(self, path: str | Path):
         self.path = str(path)
@@ -68,6 +89,21 @@ class Database:
         try:
             connection.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    password_salt TEXT NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    role TEXT NOT NULL CHECK (role IN ('admin', 'kasir')),
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS sessions (
+                    token_hash TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    expires_at TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS products (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     name TEXT NOT NULL,
@@ -79,7 +115,8 @@ class Database:
                 CREATE TABLE IF NOT EXISTS sales (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     total INTEGER NOT NULL CHECK (total >= 0),
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    user_id INTEGER
                 );
 
                 CREATE TABLE IF NOT EXISTS sale_items (
@@ -91,8 +128,154 @@ class Database:
                     unit_price INTEGER NOT NULL CHECK (unit_price >= 0)
                 );
 
+                CREATE TABLE IF NOT EXISTS printer_settings (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    mac_address TEXT NOT NULL DEFAULT '',
+                    channel INTEGER NOT NULL DEFAULT 1,
+                    enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+                    updated_at TEXT NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_sales_created_at ON sales(created_at);
                 """
+            )
+            columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(sales)")
+            }
+            if "user_id" not in columns:
+                connection.execute("ALTER TABLE sales ADD COLUMN user_id INTEGER")
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO printer_settings
+                    (id, mac_address, channel, enabled, updated_at)
+                VALUES (1, '', 1, 0, ?)
+                """,
+                (current_timestamp(),),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+    def get_user_by_username(self, username: str) -> dict | None:
+        connection = self.connect()
+        try:
+            row = connection.execute(
+                "SELECT id, username, role FROM users WHERE username = ? COLLATE NOCASE",
+                (username,),
+            ).fetchone()
+            return dict(row) if row else None
+        finally:
+            connection.close()
+
+    def create_user(self, username: str, password: str, role: str) -> dict:
+        if not isinstance(username, str):
+            raise APIError(400, "Username wajib diisi.")
+        username = username.strip().lower()
+        if not re.fullmatch(r"[a-z0-9_.-]{3,50}", username):
+            raise APIError(
+                400, "Username 3-50 karakter dan hanya boleh berisi huruf, angka, titik, strip, atau underscore."
+            )
+        if not isinstance(password, str) or len(password) < 8:
+            raise APIError(400, "Password minimal 8 karakter.")
+        if role not in {"admin", "kasir"}:
+            raise APIError(400, "Role tidak valid.")
+        salt = secrets.token_bytes(16)
+        connection = self.connect()
+        try:
+            cursor = connection.execute(
+                """
+                INSERT INTO users (username, password_salt, password_hash, role, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (username, salt.hex(), hash_password(password, salt), role, current_timestamp()),
+            )
+            connection.commit()
+            return {"id": cursor.lastrowid, "username": username, "role": role}
+        except sqlite3.IntegrityError:
+            raise APIError(409, "Username sudah digunakan.")
+        finally:
+            connection.close()
+
+    def authenticate(self, username: str, password: str) -> dict | None:
+        if not isinstance(username, str) or not isinstance(password, str):
+            return None
+        connection = self.connect()
+        try:
+            row = connection.execute(
+                "SELECT * FROM users WHERE username = ? COLLATE NOCASE",
+                (username.strip(),),
+            ).fetchone()
+            if row is None:
+                return None
+            candidate = hash_password(password, bytes.fromhex(row["password_salt"]))
+            if not hmac.compare_digest(candidate, row["password_hash"]):
+                return None
+            return {"id": row["id"], "username": row["username"], "role": row["role"]}
+        finally:
+            connection.close()
+
+    def ensure_initial_users(self) -> None:
+        users = (
+            ("admin", "admin", "KASIRM_ADMIN_PASSWORD"),
+            ("kasir", "kasir", "KASIRM_KASIR_PASSWORD"),
+        )
+        for username, role, variable in users:
+            if self.get_user_by_username(username) is None:
+                password = os.environ.get(variable)
+                if not password:
+                    raise RuntimeError(
+                        f"Set {variable} untuk membuat pengguna awal {username}."
+                    )
+                self.create_user(username, password, role)
+
+    def create_session(self, user_id: int) -> str:
+        token = secrets.token_urlsafe(32)
+        expires_at = datetime.now() + timedelta(hours=SESSION_DURATION_HOURS)
+        connection = self.connect()
+        try:
+            connection.execute(
+                "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)",
+                (hash_token(token), user_id, expires_at.isoformat(timespec="seconds")),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        return token
+
+    def get_session_user(self, token: str | None) -> dict | None:
+        if not token:
+            return None
+        connection = self.connect()
+        try:
+            row = connection.execute(
+                """
+                SELECT u.id, u.username, u.role, s.expires_at
+                FROM sessions s JOIN users u ON u.id = s.user_id
+                WHERE s.token_hash = ?
+                """,
+                (hash_token(token),),
+            ).fetchone()
+            if row is None:
+                return None
+            try:
+                expired = datetime.fromisoformat(row["expires_at"]) <= datetime.now()
+            except ValueError:
+                expired = True
+            if expired:
+                connection.execute(
+                    "DELETE FROM sessions WHERE token_hash = ?", (hash_token(token),)
+                )
+                connection.commit()
+                return None
+            return {"id": row["id"], "username": row["username"], "role": row["role"]}
+        finally:
+            connection.close()
+
+    def delete_session(self, token: str) -> None:
+        connection = self.connect()
+        try:
+            connection.execute(
+                "DELETE FROM sessions WHERE token_hash = ?", (hash_token(token),)
             )
             connection.commit()
         finally:
@@ -146,7 +329,7 @@ class Database:
         finally:
             connection.close()
 
-    def create_sale(self, items) -> dict:
+    def create_sale(self, items, user_id: int | None = None) -> dict:
         if not isinstance(items, list) or not items:
             raise APIError(400, "Keranjang belanja kosong.")
         quantities: dict[int, int] = {}
@@ -175,8 +358,8 @@ class Database:
                 lines.append((product, quantity))
 
             cursor = connection.execute(
-                "INSERT INTO sales (total, created_at) VALUES (?, ?)",
-                (total, current_timestamp()),
+                "INSERT INTO sales (total, created_at, user_id) VALUES (?, ?, ?)",
+                (total, current_timestamp(), user_id),
             )
             sale_id = cursor.lastrowid
             for product, quantity in lines:
@@ -209,7 +392,7 @@ class Database:
         connection = self.connect()
         try:
             sale = connection.execute(
-                "SELECT id, total, created_at FROM sales WHERE id = ?",
+                "SELECT id, total, created_at, user_id FROM sales WHERE id = ?",
                 (sale_id,),
             ).fetchone()
             if sale is None:
@@ -236,9 +419,12 @@ class Database:
         try:
             rows = connection.execute(
                 """
-                SELECT s.id, s.total, s.created_at, COALESCE(SUM(si.quantity), 0) AS item_count
+                SELECT s.id, s.total, s.created_at, s.user_id,
+                       COALESCE(SUM(si.quantity), 0) AS item_count,
+                       u.username AS cashier_name
                 FROM sales s
                 LEFT JOIN sale_items si ON si.sale_id = s.id
+                LEFT JOIN users u ON u.id = s.user_id
                 GROUP BY s.id
                 ORDER BY s.id DESC
                 LIMIT 100
@@ -285,6 +471,99 @@ class Database:
         finally:
             connection.close()
 
+    def get_monthly_report(self, month: str) -> dict:
+        if not re.fullmatch(r"\d{4}-\d{2}", month or ""):
+            raise APIError(400, "Bulan harus menggunakan format YYYY-MM.")
+        try:
+            year, month_number = (int(part) for part in month.split("-"))
+            start = date(year, month_number, 1)
+        except ValueError:
+            raise APIError(400, "Bulan tidak valid.")
+        if month_number == 12:
+            end = date(year + 1, 1, 1)
+        else:
+            end = date(year, month_number + 1, 1)
+        connection = self.connect()
+        try:
+            summary = connection.execute(
+                """
+                SELECT COUNT(*) AS transaction_count, COALESCE(SUM(total), 0) AS total_sales
+                FROM sales WHERE created_at >= ? AND created_at < ?
+                """,
+                (start.isoformat(), end.isoformat()),
+            ).fetchone()
+            daily_sales = connection.execute(
+                """
+                SELECT date(created_at) AS day, COUNT(*) AS transaction_count,
+                       SUM(total) AS total_sales
+                FROM sales WHERE created_at >= ? AND created_at < ?
+                GROUP BY date(created_at) ORDER BY day
+                """,
+                (start.isoformat(), end.isoformat()),
+            ).fetchall()
+            top_products = connection.execute(
+                """
+                SELECT si.product_name, SUM(si.quantity) AS quantity,
+                       SUM(si.quantity * si.unit_price) AS total
+                FROM sale_items si
+                JOIN sales s ON s.id = si.sale_id
+                WHERE s.created_at >= ? AND s.created_at < ?
+                GROUP BY si.product_name
+                ORDER BY total DESC, si.product_name
+                LIMIT 5
+                """,
+                (start.isoformat(), end.isoformat()),
+            ).fetchall()
+            return {
+                "month": month,
+                "transaction_count": summary["transaction_count"],
+                "total_sales": summary["total_sales"],
+                "daily_sales": [dict(row) for row in daily_sales],
+                "top_products": [dict(row) for row in top_products],
+            }
+        finally:
+            connection.close()
+
+    def get_printer_settings(self) -> dict:
+        connection = self.connect()
+        try:
+            row = connection.execute(
+                "SELECT id, mac_address, channel, enabled FROM printer_settings WHERE id = 1"
+            ).fetchone()
+            result = dict(row)
+            result["enabled"] = bool(result["enabled"])
+            return result
+        finally:
+            connection.close()
+
+    def update_printer_settings(
+        self, mac_address: str, channel: int, enabled: bool
+    ) -> dict:
+        if not isinstance(enabled, bool):
+            raise APIError(400, "Status printer harus berupa true atau false.")
+        mac_address = str(mac_address or "").strip().upper()
+        channel = integer_value(channel, "Channel RFCOMM", 1)
+        if channel > 30:
+            raise APIError(400, "Channel RFCOMM maksimal 30.")
+        if mac_address and not MAC_PATTERN.fullmatch(mac_address):
+            raise APIError(400, "Alamat MAC Bluetooth tidak valid.")
+        if enabled and not mac_address:
+            raise APIError(400, "Alamat MAC Bluetooth wajib diisi saat printer aktif.")
+        connection = self.connect()
+        try:
+            connection.execute(
+                """
+                UPDATE printer_settings
+                SET mac_address = ?, channel = ?, enabled = ?, updated_at = ?
+                WHERE id = 1
+                """,
+                (mac_address, channel, int(enabled), current_timestamp()),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        return self.get_printer_settings()
+
 
 class KasirmHandler(BaseHTTPRequestHandler):
     server_version = "Kasirm/1.0"
@@ -313,6 +592,25 @@ class KasirmHandler(BaseHTTPRequestHandler):
             self.log_error("Request failed: %s", error)
             self.send_json(500, {"error": "Terjadi kesalahan server."})
 
+    def session_token(self) -> str | None:
+        try:
+            cookie = SimpleCookie(self.headers.get("Cookie", ""))
+        except Exception:
+            return None
+        morsel = cookie.get(SESSION_COOKIE)
+        return morsel.value if morsel else None
+
+    def current_user(self) -> dict | None:
+        return self.db.get_session_user(self.session_token())
+
+    def require_user(self, roles: set[str] | None = None) -> dict:
+        user = self.current_user()
+        if user is None:
+            raise APIError(401, "Silakan login terlebih dahulu.")
+        if roles is not None and user["role"] not in roles:
+            raise APIError(403, "Anda tidak memiliki akses ke fitur ini.")
+        return user
+
     def get_route(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
@@ -322,48 +620,115 @@ class KasirmHandler(BaseHTTPRequestHandler):
         if path.startswith("/static/"):
             self.serve_static(path[len("/static/"):])
             return
+        if path == "/api/auth/me":
+            self.send_json(200, {"user": self.current_user()})
+            return
+
+        user = self.require_user()
         if path == "/api/products":
             search = parse_qs(parsed.query).get("search", [""])[0]
             self.send_json(200, self.db.list_products(search))
             return
         if path == "/api/sales":
+            self.require_user({"admin"})
             self.send_json(200, self.db.list_sales())
             return
         if path == "/api/report":
-            day = parse_qs(parsed.query).get("date", [None])[0]
-            self.send_json(200, self.db.get_report(day))
+            self.require_user({"admin"})
+            query = parse_qs(parsed.query)
+            if query.get("month"):
+                self.send_json(200, self.db.get_monthly_report(query["month"][0]))
+            else:
+                self.send_json(200, self.db.get_report(query.get("date", [None])[0]))
+            return
+        if path == "/api/printer/settings":
+            self.send_json(200, self.db.get_printer_settings())
             return
         parts = path.strip("/").split("/")
         if len(parts) == 3 and parts[:2] == ["api", "sales"]:
             sale_id = integer_value(parts[2], "ID transaksi", 1)
-            self.send_json(200, self.db.get_sale(sale_id))
+            sale = self.db.get_sale(sale_id)
+            if user["role"] != "admin" and sale["user_id"] != user["id"]:
+                raise APIError(403, "Anda tidak dapat melihat transaksi pengguna lain.")
+            self.send_json(200, sale)
             return
         self.send_json(404, {"error": "Endpoint tidak ditemukan."})
 
     def post_route(self) -> None:
         path = urlparse(self.path).path
-        data = self.read_json()
+        if path == "/api/auth/login":
+            data = self.read_json()
+            user = self.db.authenticate(data.get("username"), data.get("password"))
+            if user is None:
+                raise APIError(401, "Username atau password salah.")
+            token = self.db.create_session(user["id"])
+            cookie = (
+                f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; "
+                f"Max-Age={SESSION_DURATION_HOURS * 3600}"
+            )
+            self.send_json(200, {"user": user}, {"Set-Cookie": cookie})
+            return
+        if path == "/api/auth/logout":
+            token = self.session_token()
+            if token:
+                self.db.delete_session(token)
+            cookie = f"{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+            self.send_json(200, {"ok": True}, {"Set-Cookie": cookie})
+            return
+
+        user = self.require_user()
         if path == "/api/products":
-            name, price, stock = product_values(data)
+            self.require_user({"admin"})
+            name, price, stock = product_values(self.read_json())
             product = self.db.create_product(name, price, stock)
             self.send_json(201, product)
             return
         if path == "/api/sales":
-            sale = self.db.create_sale(data.get("items"))
+            data = self.read_json()
+            sale = self.db.create_sale(data.get("items"), user["id"])
             self.send_json(201, sale)
+            return
+        if path == "/api/printer/test":
+            self.send_printer(build_test_receipt())
+            self.send_json(200, {"ok": True})
+            return
+        if path == "/api/printer/print":
+            data = self.read_json()
+            sale_id = integer_value(data.get("sale_id"), "ID transaksi", 1)
+            sale = self.db.get_sale(sale_id)
+            if user["role"] != "admin" and sale["user_id"] != user["id"]:
+                raise APIError(403, "Anda tidak dapat mencetak transaksi pengguna lain.")
+            self.send_printer(build_receipt(sale))
+            self.send_json(200, {"ok": True})
             return
         self.send_json(404, {"error": "Endpoint tidak ditemukan."})
 
     def put_route(self) -> None:
+        self.require_user()
         path = urlparse(self.path).path
         parts = path.strip("/").split("/")
-        if len(parts) != 3 or parts[:2] != ["api", "products"]:
-            self.send_json(404, {"error": "Endpoint tidak ditemukan."})
+        if len(parts) == 3 and parts[:2] == ["api", "products"]:
+            self.require_user({"admin"})
+            product_id = integer_value(parts[2], "ID produk", 1)
+            name, price, stock = product_values(self.read_json())
+            product = self.db.update_product(product_id, name, price, stock)
+            self.send_json(200, product)
             return
-        product_id = integer_value(parts[2], "ID produk", 1)
-        name, price, stock = product_values(self.read_json())
-        product = self.db.update_product(product_id, name, price, stock)
-        self.send_json(200, product)
+        if path == "/api/printer/settings":
+            self.require_user({"admin"})
+            data = self.read_json()
+            settings = self.db.update_printer_settings(
+                data.get("mac_address"), data.get("channel"), data.get("enabled")
+            )
+            self.send_json(200, settings)
+            return
+        self.send_json(404, {"error": "Endpoint tidak ditemukan."})
+
+    def send_printer(self, payload: bytes) -> None:
+        try:
+            ReceiptPrinter(self.db.get_printer_settings()).send(payload)
+        except PrinterError as error:
+            raise APIError(400, str(error))
 
     def read_json(self) -> dict:
         try:
@@ -380,12 +745,14 @@ class KasirmHandler(BaseHTTPRequestHandler):
             raise APIError(400, "Body JSON harus berupa objek.")
         return data
 
-    def send_json(self, status: int, payload) -> None:
+    def send_json(self, status: int, payload, headers: dict | None = None) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -420,6 +787,7 @@ def main() -> None:
     port = int(os.environ.get("PORT", "8000"))
     db_path = os.environ.get("KASIRM_DB_PATH", str(BASE_DIR / "kasirm.db"))
     db = Database(db_path)
+    db.ensure_initial_users()
     server = KasirmServer(("127.0.0.1", port), db)
     print(f"Kasirm berjalan di http://127.0.0.1:{port}")
     try:

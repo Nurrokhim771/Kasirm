@@ -1,7 +1,14 @@
 const state = {
+  user: null,
   products: [],
   cart: new Map(),
   editingProductId: null,
+  currentSaleId: null,
+  printerSettings: {
+    enabled: false,
+    mac_address: "",
+    channel: 1,
+  },
 };
 
 const currencyFormatter = new Intl.NumberFormat("id-ID", {
@@ -13,6 +20,10 @@ const currencyFormatter = new Intl.NumberFormat("id-ID", {
 const dateFormatter = new Intl.DateTimeFormat("id-ID", {
   dateStyle: "medium",
   timeStyle: "short",
+});
+
+const dayFormatter = new Intl.DateTimeFormat("id-ID", {
+  dateStyle: "medium",
 });
 
 function byId(id) {
@@ -40,6 +51,14 @@ function formatDateTime(value) {
     return value;
   }
   return dateFormatter.format(date);
+}
+
+function formatDay(value) {
+  const date = new Date(`${value}T00:00:00`);
+  if (Number.isNaN(date.getTime())) {
+    return value;
+  }
+  return dayFormatter.format(date);
 }
 
 function localDateString() {
@@ -74,9 +93,49 @@ async function api(url, options = {}) {
     data = {};
   }
   if (!response.ok) {
+    if (response.status === 401 && !url.startsWith("/api/auth/")) {
+      showLogin();
+    }
     throw new Error(data.error || "Permintaan gagal.");
   }
   return data;
+}
+
+function showLogin() {
+  state.user = null;
+  state.cart.clear();
+  if (byId("receipt-dialog").open) {
+    byId("receipt-dialog").close();
+  }
+  byId("app-shell").hidden = true;
+  byId("login-screen").hidden = false;
+  byId("login-password").value = "";
+  byId("login-error").hidden = true;
+  renderCart();
+}
+
+async function showApp(user) {
+  state.user = user;
+  byId("login-screen").hidden = true;
+  byId("app-shell").hidden = false;
+  byId("current-user").textContent = `${user.username} · ${user.role}`;
+  document.querySelectorAll("[data-admin]").forEach((element) => {
+    element.hidden = user.role !== "admin";
+  });
+  ["printer-mac", "printer-channel", "printer-enabled"].forEach((id) => {
+    byId(id).disabled = user.role !== "admin";
+  });
+  byId("save-printer").hidden = user.role !== "admin";
+  switchTab("pos");
+  const loaders = [loadPrinterSettings(), loadProducts()];
+  if (user.role === "admin") {
+    loaders.push(loadSales(), loadReport());
+  }
+  try {
+    await Promise.all(loaders);
+  } catch (error) {
+    showMessage(error.message, true);
+  }
 }
 
 function renderProductGrid() {
@@ -125,6 +184,9 @@ function renderProductTable() {
 }
 
 async function loadProducts() {
+  if (!state.user) {
+    return;
+  }
   const search = byId("product-search").value.trim();
   state.products = await api(`/api/products?search=${encodeURIComponent(search)}`);
   renderProductGrid();
@@ -202,7 +264,9 @@ function changeQuantity(productId, difference) {
 }
 
 function showReceipt(sale) {
+  state.currentSaleId = sale.id;
   byId("receipt-title").textContent = `Transaksi #${sale.id}`;
+  byId("print-receipt").hidden = !state.printerSettings.enabled;
   const items = sale.items
     .map(
       (item) => `
@@ -242,6 +306,18 @@ function showReceipt(sale) {
   }
 }
 
+async function printSale(saleId) {
+  try {
+    await api("/api/printer/print", {
+      method: "POST",
+      body: JSON.stringify({ sale_id: saleId }),
+    });
+    showMessage("Struk berhasil dikirim ke printer.");
+  } catch (error) {
+    showMessage(`Transaksi tersimpan, tetapi struk belum tercetak: ${error.message}`, true);
+  }
+}
+
 async function checkout() {
   const button = byId("checkout");
   const items = Array.from(state.cart.entries()).map(([productId, item]) => ({
@@ -257,9 +333,16 @@ async function checkout() {
     });
     state.cart.clear();
     renderCart();
-    showMessage(`Transaksi #${sale.id} berhasil. Total ${formatCurrency(sale.total)}.`);
     showReceipt(sale);
-    await Promise.all([loadProducts(), loadSales()]);
+    showMessage(`Transaksi #${sale.id} berhasil. Total ${formatCurrency(sale.total)}.`);
+    const loaders = [loadProducts()];
+    if (state.user.role === "admin") {
+      loaders.push(loadSales(), loadReport());
+    }
+    await Promise.allSettled(loaders);
+    if (state.printerSettings.enabled) {
+      await printSale(sale.id);
+    }
   } catch (error) {
     showMessage(error.message, true);
   } finally {
@@ -329,7 +412,7 @@ async function saveProduct(event) {
 function renderSales(sales) {
   const table = byId("sales-table");
   if (!sales.length) {
-    table.innerHTML = '<tr><td colspan="5" class="empty-state">Belum ada transaksi.</td></tr>';
+    table.innerHTML = '<tr><td colspan="6" class="empty-state">Belum ada transaksi.</td></tr>';
     return;
   }
   table.innerHTML = sales
@@ -338,6 +421,7 @@ function renderSales(sales) {
         <tr>
           <td>#${sale.id}</td>
           <td>${formatDateTime(sale.created_at)}</td>
+          <td>${escapeHtml(sale.cashier_name || "—")}</td>
           <td>${sale.item_count} item</td>
           <td><strong>${formatCurrency(sale.total)}</strong></td>
           <td>
@@ -350,21 +434,45 @@ function renderSales(sales) {
 }
 
 async function loadSales() {
+  if (!state.user || state.user.role !== "admin") {
+    return;
+  }
   const sales = await api("/api/sales");
   renderSales(sales);
 }
 
 async function loadReport() {
-  const day = byId("report-date").value || localDateString();
-  const report = await api(`/api/report?date=${encodeURIComponent(day)}`);
-  byId("report-total").textContent = formatCurrency(report.total_sales);
-  byId("report-count").textContent = report.transaction_count;
-  const table = byId("report-products");
-  if (!report.top_products.length) {
-    table.innerHTML = '<tr><td colspan="3" class="empty-state">Belum ada penjualan pada tanggal ini.</td></tr>';
+  if (!state.user || state.user.role !== "admin") {
     return;
   }
-  table.innerHTML = report.top_products
+  const month = byId("report-month").value || localDateString().slice(0, 7);
+  const report = await api(`/api/report?month=${encodeURIComponent(month)}`);
+  byId("report-total").textContent = formatCurrency(report.total_sales);
+  byId("report-count").textContent = report.transaction_count;
+
+  const dailyTable = byId("report-daily");
+  if (!report.daily_sales.length) {
+    dailyTable.innerHTML = '<tr><td colspan="3" class="empty-state">Belum ada penjualan pada bulan ini.</td></tr>';
+  } else {
+    dailyTable.innerHTML = report.daily_sales
+      .map(
+        (day) => `
+          <tr>
+            <td>${formatDay(day.day)}</td>
+            <td>${day.transaction_count}</td>
+            <td><strong>${formatCurrency(day.total_sales)}</strong></td>
+          </tr>
+        `,
+      )
+      .join("");
+  }
+
+  const productTable = byId("report-products");
+  if (!report.top_products.length) {
+    productTable.innerHTML = '<tr><td colspan="3" class="empty-state">Belum ada produk terlaris.</td></tr>';
+    return;
+  }
+  productTable.innerHTML = report.top_products
     .map(
       (product) => `
         <tr>
@@ -377,7 +485,63 @@ async function loadReport() {
     .join("");
 }
 
+async function loadPrinterSettings() {
+  if (!state.user) {
+    return;
+  }
+  state.printerSettings = await api("/api/printer/settings");
+  byId("printer-mac").value = state.printerSettings.mac_address;
+  byId("printer-channel").value = state.printerSettings.channel;
+  byId("printer-enabled").checked = state.printerSettings.enabled;
+  byId("printer-status").textContent = state.printerSettings.enabled
+    ? "Printer aktif dan siap digunakan."
+    : "Printer belum diaktifkan.";
+  byId("print-receipt").hidden = !state.printerSettings.enabled;
+}
+
+async function savePrinterSettings(event) {
+  event.preventDefault();
+  if (!state.user || state.user.role !== "admin") {
+    return;
+  }
+  const button = byId("save-printer");
+  button.disabled = true;
+  try {
+    await api("/api/printer/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        mac_address: byId("printer-mac").value,
+        channel: Number(byId("printer-channel").value),
+        enabled: byId("printer-enabled").checked,
+      }),
+    });
+    showMessage("Pengaturan printer berhasil disimpan.");
+    await loadPrinterSettings();
+  } catch (error) {
+    showMessage(error.message, true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function testPrinter() {
+  const button = byId("test-printer");
+  button.disabled = true;
+  try {
+    await api("/api/printer/test", { method: "POST" });
+    showMessage("Tes printer berhasil dikirim.");
+  } catch (error) {
+    showMessage(error.message, true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
 function switchTab(tab) {
+  const selectedButton = document.querySelector(`.tab[data-tab="${tab}"]`);
+  if (!selectedButton || selectedButton.hidden) {
+    tab = "pos";
+  }
   document.querySelectorAll(".tab").forEach((button) => {
     button.classList.toggle("active", button.dataset.tab === tab);
   });
@@ -386,28 +550,65 @@ function switchTab(tab) {
     panel.hidden = !active;
     panel.classList.toggle("active", active);
   });
-  const loader = {
+  const loaders = {
     products: loadProducts,
     sales: loadSales,
     reports: loadReport,
-  }[tab];
-  if (loader) {
-    loader().catch((error) => showMessage(error.message, true));
+    printer: loadPrinterSettings,
+  };
+  if (loaders[tab] && (tab === "printer" || (state.user && state.user.role === "admin"))) {
+    loaders[tab]().catch((error) => showMessage(error.message, true));
   }
 }
 
 async function initialize() {
-  byId("report-date").value = localDateString();
+  byId("report-month").value = localDateString().slice(0, 7);
   renderCart();
   try {
-    await Promise.all([loadProducts(), loadSales(), loadReport()]);
-  } catch (error) {
-    showMessage(error.message, true);
+    const data = await api("/api/auth/me");
+    if (data.user) {
+      await showApp(data.user);
+    } else {
+      showLogin();
+    }
+  } catch {
+    showLogin();
   }
 }
 
 document.querySelectorAll(".tab").forEach((button) => {
   button.addEventListener("click", () => switchTab(button.dataset.tab));
+});
+
+byId("login-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = byId("login-button");
+  button.disabled = true;
+  byId("login-error").hidden = true;
+  try {
+    const data = await api("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({
+        username: byId("login-username").value,
+        password: byId("login-password").value,
+      }),
+    });
+    await showApp(data.user);
+  } catch (error) {
+    byId("login-error").textContent = error.message;
+    byId("login-error").hidden = false;
+  } finally {
+    button.disabled = false;
+  }
+});
+
+byId("logout").addEventListener("click", async () => {
+  try {
+    await api("/api/auth/logout", { method: "POST" });
+    showLogin();
+  } catch (error) {
+    showMessage(error.message, true);
+  }
 });
 
 let searchTimer;
@@ -473,8 +674,16 @@ byId("sales-table").addEventListener("click", async (event) => {
   }
 });
 
-byId("report-date").addEventListener("change", () => {
+byId("report-month").addEventListener("change", () => {
   loadReport().catch((error) => showMessage(error.message, true));
+});
+
+byId("printer-form").addEventListener("submit", savePrinterSettings);
+byId("test-printer").addEventListener("click", testPrinter);
+byId("print-receipt").addEventListener("click", () => {
+  if (state.currentSaleId) {
+    printSale(state.currentSaleId);
+  }
 });
 
 byId("close-receipt").addEventListener("click", () => {
